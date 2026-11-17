@@ -36,6 +36,7 @@ Connection + wire-format handling is modelled on the legacy scope-client.py refe
   python -m adcscope                 # discover via mDNS + nat.env, pick in the UI
   python -m adcscope -m fry          # auto-pick a discovered device by hostname
   python -m adcscope --ip 192.168.4.2 [--port 24]
+  python -m adcscope --capture 20 --ip 192.168.4.7 --out /tmp/cap   # headless record, no GUI
   python -m adcscope --load data/fry/2000w-inverter-midday-20260606T131106Z   # offline, no device
 
 Devices mDNS cannot reach (behind a NAT router, say) are supplied by whatever discovery hooks
@@ -61,22 +62,34 @@ if _ROOT not in sys.path:
 
 from discover import ScopeDiscovery
 
-# macOS: fastplotlib's canvas (rendercanvas -> `glfw` pip pkg) and imgui_bundle each ship their own
-# libglfw. Loading both registers the GLFW NSApp/window delegates twice and mouse events route to the
-# wrong (unused) GLFW, so the window renders but the controls never get input. Point the `glfw` pkg at
-# imgui_bundle's bundled dylib *before* fastplotlib imports it, so only one GLFW is ever loaded.
-if sys.platform == "darwin" and not os.environ.get("PYGLFW_LIBRARY"):
-    try:
-        import imgui_bundle
-        _glfw_lib = os.path.join(os.path.dirname(imgui_bundle.__file__), "libglfw.3.dylib")
-        if os.path.exists(_glfw_lib):
-            os.environ["PYGLFW_LIBRARY"] = _glfw_lib
-    except Exception:
-        pass
+fpl = imgui = None               # GUI stack, imported by _load_gui() so --capture runs headless
 
-import fastplotlib as fpl
-from fastplotlib.ui import EdgeWindow
-from imgui_bundle import imgui
+
+def _pin_glfw():
+    """macOS: fastplotlib's canvas (rendercanvas -> `glfw` pip pkg) and imgui_bundle each ship their
+    own libglfw. Loading both registers the GLFW NSApp/window delegates twice and mouse events route
+    to the wrong (unused) GLFW, so the window renders but the controls never get input. Point the
+    `glfw` pkg at imgui_bundle's bundled dylib *before* fastplotlib imports it."""
+    if sys.platform == "darwin" and not os.environ.get("PYGLFW_LIBRARY"):
+        try:
+            import imgui_bundle
+            _glfw_lib = os.path.join(os.path.dirname(imgui_bundle.__file__), "libglfw.3.dylib")
+            if os.path.exists(_glfw_lib):
+                os.environ["PYGLFW_LIBRARY"] = _glfw_lib
+        except Exception:
+            pass
+
+
+def _load_gui():
+    """Import fastplotlib/imgui (GUI mode only) and return the Controls class bound to EdgeWindow."""
+    global fpl, imgui
+    _pin_glfw()
+    import fastplotlib as _fpl
+    from fastplotlib.ui import EdgeWindow
+    from imgui_bundle import imgui as _imgui
+    fpl, imgui = _fpl, _imgui
+    return type("Controls", (ControlsBody, EdgeWindow), {})
+
 
 CHANNEL_COLORS = ["magenta", "cyan", "yellow", "green", "red", "white", "orange", "blue"]
 GRID_COLOR = "#444444"
@@ -206,6 +219,8 @@ class Channel:
 
 
 class ScopeState:
+    channel_cls = Channel           # sample sink per channel; --capture swaps in RecChannel
+
     def __init__(self, args):
         self.args = args
         self.rate = args.rate
@@ -250,7 +265,7 @@ class ScopeState:
         with self.lock:
             if cid in self.channels:
                 return
-            ch = Channel(cid, name, typ, bitlen, self.args.median)
+            ch = self.channel_cls(cid, name, typ, bitlen, self.args.median)
             s = self.saved_channels.get(name)
             if s:
                 ch.scale = float(s.get("scale", ch.scale))
@@ -509,7 +524,8 @@ def find_trigger(a, level, rising, min_post):
 # ---------------------------------------------------------------------------
 # control panel
 # ---------------------------------------------------------------------------
-class Controls(EdgeWindow):
+class ControlsBody:
+    """Control panel; combined with fastplotlib's EdgeWindow by _load_gui()."""
     def __init__(self, figure, state: ScopeState, size=330, location="right"):
         super().__init__(figure=figure, size=size, location=location, title="adcscope")
         self.s = state
@@ -938,6 +954,137 @@ def do_load(state: ScopeState):
 
 
 # ---------------------------------------------------------------------------
+# headless capture (--capture SECONDS): no GUI imports
+# ---------------------------------------------------------------------------
+class RecChannel:
+    """Unbounded sample sink for --capture: keeps every raw value plus first/last batch arrival."""
+    def __init__(self, cid, name, typ, bitlen, median=False):
+        self.cid, self.name, self.typ, self.bitlen = cid, name, typ, bitlen
+        self.scale, self.coupling = 1.0, "DC"
+        self.offset = -float(1 << (bitlen - 1)) if typ == 'u' else 0.0
+        self.parts = []
+        self.n_samples = 0
+        self.n_first = 0                 # samples in the first batch (arrived before t_first)
+        self.t_first = self.t_last = 0.0
+
+    def add_batch(self, vals, t_now, fallback_dt):
+        if len(vals) == 0:
+            return
+        if not self.parts:
+            self.t_first, self.n_first = t_now, len(vals)
+        a = np.asarray(vals, dtype=np.int32)
+        if self.typ == 'i':
+            a[a >= 1 << (self.bitlen - 1)] -= 1 << self.bitlen
+        self.parts.append(a.astype(np.int16))
+        self.n_samples += len(vals)
+        self.t_last = t_now
+
+    def values(self):
+        return np.concatenate(self.parts) if self.parts else np.zeros(0, np.int16)
+
+    def sample_rate(self):
+        """Samples after the first batch over the first..last batch arrival span (Hz), 0 if unknown."""
+        dt = self.t_last - self.t_first
+        return (self.n_samples - self.n_first) / dt if dt > 0 else 0.0
+
+
+def write_capture(state: ScopeState, out_dir, meta=None):
+    """Write `<ch>_<SR>.npz` (int16 `v`) per channel plus `view.json` into `out_dir`, the layout of
+    "save NPZ", and a `capture.json` with per-channel counts/rates. Returns [(ch, n, sr, path)]."""
+    import json
+    os.makedirs(out_dir, exist_ok=True)
+    chans = state.channel_list()
+    with open(os.path.join(out_dir, "view.json"), "w") as f:
+        json.dump({c.name: {"scale": c.scale, "offset": c.offset, "coupling": c.coupling}
+                   for c in chans}, f)
+    rows = []
+    for c in chans:
+        v = c.values()
+        if not v.size:
+            continue
+        sr = c.sample_rate()
+        fn = os.path.join(out_dir, f"{c.name}_{int(round(sr))}.npz")
+        np.savez_compressed(fn, v=v)
+        rows.append((c, v, sr, fn))
+    info = dict(meta or {}, hostname=state.hostname,
+                channels={c.name: {"cid": c.cid, "n": int(v.size), "rate_hz": sr}
+                          for c, v, sr, _ in rows})
+    with open(os.path.join(out_dir, "capture.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    return rows
+
+
+def _capture_target(args):
+    if args.ip:
+        return (args.ip, args.port, None)
+    from discover import discover_endpoints, choose_endpoint
+    cand = discover_endpoints()
+    if args.match:      # NAT endpoints may be unnamed; the header hostname is checked after connect
+        named = [c for c in cand if c[2] and args.match in c[2]]
+        return named[0] if named else None
+    return choose_endpoint(cand, interactive=False) if len(cand) == 1 else None
+
+
+def capture_main(args):
+    """Record every channel for args.capture seconds and save it; exit status 0 only with data."""
+    target = _capture_target(args)
+    if target is None:
+        print("capture: no target (give --ip, or -m NAME matching one discovered device)",
+              file=sys.stderr)
+        return 2
+    host, port, _ = target
+    state = ScopeState(args)
+    state.channel_cls = RecChannel
+    dec = Decoder(state)
+    try:
+        s = socket.create_connection((host, port), timeout=5)
+    except OSError as e:
+        print(f"capture: connect {host}:{port} failed: {e}", file=sys.stderr)
+        return 3
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.settimeout(1.0)
+    t_conn = time.time()
+    t_end = t_conn + args.capture
+    t_rx = t_conn
+    nbytes = 0
+    try:
+        while time.time() < t_end:
+            try:
+                buf = s.recv(8192)
+            except socket.timeout:
+                if time.time() - t_rx > 8:
+                    print("capture: no data for 8 s", file=sys.stderr)
+                    break
+                continue
+            if not buf:
+                print("capture: connection closed by device", file=sys.stderr)
+                break
+            t_rx = time.time()
+            nbytes += len(buf)
+            dec.decode(buf, t_rx)
+            if args.match and state.hostname and args.match not in state.hostname:
+                print(f"capture: {host}:{port} is {state.hostname!r}, not {args.match!r}",
+                      file=sys.stderr)
+                return 4
+    except KeyboardInterrupt:
+        pass
+    finally:
+        s.close()
+    out = args.out or os.path.join(_sanitize(state.hostname or "scope"),
+                                   time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t_conn)))
+    rows = write_capture(state, out, meta={"host": host, "port": port, "t_start": t_conn,
+                                           "duration_s": t_rx - t_conn, "bytes": nbytes})
+    print(f"{state.hostname or '?'} {host}:{port}  {nbytes} B in {t_rx - t_conn:.1f} s -> {out}")
+    print(f"{'channel':<12}{'n':>9}{'rate Hz':>10}{'mean':>10}{'std':>9}")
+    for c, v, sr, _ in rows:
+        print(f"{c.name:<12}{v.size:>9}{sr:>10.1f}{v.mean():>10.2f}{v.std():>9.2f}")
+    if not rows:
+        print("capture: no samples received", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # render
 # ---------------------------------------------------------------------------
 def main():
@@ -949,10 +1096,17 @@ def main():
     ap.add_argument("--median", action="store_true", help="5-tap median spike filter")
     ap.add_argument("--load", metavar="DIR",
                     help="open a saved capture directory instead of connecting to a device")
+    ap.add_argument("--capture", type=float, metavar="SECONDS",
+                    help="headless: record all channels for SECONDS, save, print stats, exit")
+    ap.add_argument("--out", metavar="DIR",
+                    help="--capture output directory (default <hostname>/<UTC-datetime>)")
     ap.add_argument("--discover-interval", type=float, default=3.0,
                     help="seconds between background device-discovery sweeps")
     args = ap.parse_args()
 
+    if args.capture is not None:
+        sys.exit(capture_main(args))
+    Controls = _load_gui()
     state = ScopeState(args)
     load_settings(state, SETTINGS_PATH)
     atexit.register(save_settings, state, SETTINGS_PATH)

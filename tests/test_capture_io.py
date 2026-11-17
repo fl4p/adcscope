@@ -124,6 +124,7 @@ def test_csv_roundtrip_values():
 def test_macos_single_glfw_env():
     if sys.platform != "darwin":
         return
+    fs._pin_glfw()          # the GUI path calls this before importing fastplotlib
     lib = os.environ.get("PYGLFW_LIBRARY")
     assert lib and os.path.exists(lib) and "imgui_bundle" in lib, \
         "PYGLFW_LIBRARY should point at imgui_bundle's bundled libglfw to avoid the dual-GLFW input bug"
